@@ -28,7 +28,7 @@ from tools.mcp.manager import (
     register_mcp_servers,
     retry_mcp_connections_now,
 )
-from tools.mcp.models import get_runtime_store
+from tools.mcp.models import _server_key, get_runtime_store
 from tools.mcp.runtime import reconcile_mcp_servers_with_config, refresh_live_mcp_server_tools
 from tools.registry import registry
 from tools.toolsets import resolve_toolset
@@ -1001,3 +1001,39 @@ def test_discovery_timeout_leaves_a_newer_retry_of_a_failed_server_alone(monkeyp
         assert set(store.connect_errors) == set(store.connect_failures) == {"slow"}
         with pytest.raises(TimeoutError):
             second.result(timeout=15.0)
+
+
+def test_named_shutdown_clears_a_failed_server_only_in_its_own_profile(tmp_path, monkeypatch) -> None:
+    def row() -> dict[str, Any]:
+        [entry] = json.loads(manage_connections({"action": "status"}))["mcp_servers"]
+        return entry
+
+    monkeypatch.delenv("MCP_TEST_UNSET_TOKEN", raising=False)
+    store = get_runtime_store()
+    homes = [tmp_path / "a", tmp_path / "b"]
+    with multiplex_profiles(), RunningFakeHttpMcpServer() as srv:
+        for home in homes:
+            home.mkdir()
+            (home / "config.yaml").write_text(
+                f"mcp_servers:\n  same:\n    url: {srv.url}\n"
+                "    headers: {Authorization: 'Bearer ${MCP_TEST_UNSET_TOKEN}'}\n", encoding="utf-8")
+            with scoped_home(home):
+                discover_mcp_tools()
+                failed = row()
+                assert failed["failure_class"] == "missing_credentials"
+        assert srv.faults.requests_seen == [] and store.servers == {}
+        ledgers = (store.scope_keys, store.connect_errors, store.connect_error_classes,
+                   store.connect_failures, store.connect_retry_after)
+        with scoped_home(homes[1]):
+            key_b = _server_key("same")
+        kept = [{key_b: ledger[key_b]} for ledger in ledgers]
+
+        MCPManager(homes[0]).shutdown(names={"same", "unknown"})
+
+        with scoped_home(homes[0]):
+            cleared = row()
+        with scoped_home(homes[1]):
+            assert row() == failed
+    assert cleared["state"] == "not_connected"
+    assert "error" not in cleared and "failure_class" not in cleared
+    assert list(ledgers) == kept
